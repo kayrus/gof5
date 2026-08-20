@@ -22,6 +22,7 @@ type Config struct {
 	OverrideDNS       []net.IP       `yaml:"-"`
 	OverrideDNSSuffix []string       `yaml:"overrideDNSSuffix"`
 	Routes            *netaddr.IPSet `yaml:"-"`
+	Routes6           *netaddr.IPSet `yaml:"-"`
 	PPPdArgs          []string       `yaml:"pppdArgs"`
 	InsecureTLS       bool           `yaml:"insecureTLS"`
 	DTLS              bool           `yaml:"dtls"`
@@ -51,6 +52,7 @@ func (r *Config) UnmarshalYAML(unmarshal func(interface{}) error) error {
 		tmp
 		ListenDNS   *string  `yaml:"listenDNS"`
 		Routes      []string `yaml:"routes"`
+		Routes6     []string `yaml:"routes6"`
 		PPPdArgs    []string `yaml:"pppdArgs"`
 		OverrideDNS []string `yaml:"overrideDNS"`
 	}
@@ -72,11 +74,26 @@ func (r *Config) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	r.Routes = new(netaddr.IPSet)
 	if s.Routes != nil {
 		// handle the case, when routes is an empty list
-		parsedCIDRs, err := parseCIDRs(s.Routes, net.IPv4len)
+		v4, v6, err := parseRoutes(s.Routes)
 		if err != nil {
 			return err
 		}
-		r.Routes = subnetsToIPSet(parsedCIDRs)
+		r.Routes = v4
+		r.Routes6 = v6
+	}
+
+	if s.Routes6 != nil {
+		_, v6, err := parseRoutes(s.Routes6)
+		if err != nil {
+			return err
+		}
+		if r.Routes6 == nil {
+			r.Routes6 = v6
+		} else {
+			for _, n := range v6.GetNetworks() {
+				r.Routes6.InsertNet(n)
+			}
+		}
 	}
 
 	if len(s.OverrideDNS) > 0 {
@@ -227,8 +244,8 @@ func (o *Object) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	o.ExcludeSubnets = processCIDRs(s.ExcludeSubnets, net.IPv4len)
 	o.ExcludeSubnets6 = processCIDRs(s.ExcludeSubnets6, net.IPv6len)
 
-	// TODO: support IPv6 routes
 	o.Routes = inverseCIDRs4(o.ExcludeSubnets)
+	o.Routes6 = inverseCIDRs6(o.ExcludeSubnets6)
 
 	o.HDLCFraming, err = strToBool(s.HDLCFraming)
 	if err != nil {
@@ -364,6 +381,47 @@ func subnetsToIPSet(subnets []*net.IPNet) *netaddr.IPSet {
 	return ipSet4
 }
 
+// parseRoutes parses a list of entries that may be IPv4/IPv6 addresses, CIDRs,
+// or hostnames.  IP addresses and CIDRs are sorted into v4/v6 by address family.
+// Hostnames are resolved via A and AAAA lookups; the results are sorted likewise.
+// Both returned sets are always non-nil.
+func parseRoutes(entries []string) (v4 *netaddr.IPSet, v6 *netaddr.IPSet, err error) {
+	v4 = &netaddr.IPSet{}
+	v6 = &netaddr.IPSet{}
+
+	insertIP := func(ip net.IP) {
+		if ip4 := ip.To4(); ip4 != nil {
+			v4.InsertNet(&net.IPNet{IP: ip4, Mask: net.CIDRMask(32, 32)})
+		} else {
+			v6.InsertNet(&net.IPNet{IP: ip.To16(), Mask: net.CIDRMask(128, 128)})
+		}
+	}
+
+	for _, s := range entries {
+		if ip := net.ParseIP(s); ip != nil {
+			insertIP(ip)
+			continue
+		}
+		if _, cidr, e := net.ParseCIDR(s); e == nil {
+			if ip4 := cidr.IP.To4(); ip4 != nil {
+				v4.InsertNet(&net.IPNet{IP: ip4, Mask: cidr.Mask})
+			} else {
+				v6.InsertNet(&net.IPNet{IP: cidr.IP.To16(), Mask: cidr.Mask})
+			}
+			continue
+		}
+		// treat as hostname
+		ips, e := net.LookupIP(s)
+		if e != nil {
+			return nil, nil, fmt.Errorf("failed to resolve %q: %v", s, e)
+		}
+		for _, ip := range ips {
+			insertIP(ip)
+		}
+	}
+	return v4, v6, nil
+}
+
 func inverseCIDRs4(exclude []*net.IPNet) *netaddr.IPSet {
 	// initialize an empty IPSet
 	ipSet4 := &netaddr.IPSet{}
@@ -405,6 +463,42 @@ func inverseCIDRs4(exclude []*net.IPNet) *netaddr.IPSet {
 
 	// get a routes list
 	return ipSet4
+}
+
+func inverseCIDRs6(exclude []*net.IPNet) *netaddr.IPSet {
+	ipSet6 := &netaddr.IPSet{}
+
+	all := &net.IPNet{
+		IP:   make(net.IP, net.IPv6len),
+		Mask: net.CIDRMask(0, 128),
+	}
+	ipSet6.InsertNet(all)
+
+	loopback := &net.IPNet{
+		IP:   net.IPv6loopback,
+		Mask: net.CIDRMask(128, 128),
+	}
+	ipSet6.RemoveNet(loopback)
+
+	// fe80::/10 link-local unicast
+	linkLocal := &net.IPNet{
+		IP:   net.IP{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+		Mask: net.CIDRMask(10, 128),
+	}
+	ipSet6.RemoveNet(linkLocal)
+
+	// ff00::/8 multicast
+	multicast := &net.IPNet{
+		IP:   net.IP{0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+		Mask: net.CIDRMask(8, 128),
+	}
+	ipSet6.RemoveNet(multicast)
+
+	for _, v := range exclude {
+		ipSet6.RemoveNet(v)
+	}
+
+	return ipSet6
 }
 
 type AgentInfo struct {
