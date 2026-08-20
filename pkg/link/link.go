@@ -53,6 +53,7 @@ type vpnLink struct {
 	mtuInt        uint16
 	debug         bool
 	routeHandler  *route.Handler
+	routeHandler6 *route.Handler
 	resolvHandler *resolv.Handler
 }
 
@@ -360,6 +361,19 @@ func (l *vpnLink) WaitAndConfig(cfg *config.Config) {
 	}
 	l.routeHandler.Add()
 
+	if cfg.IPv6 {
+		routes6 := cfg.Routes6
+		if routes6 == nil {
+			routes6 = cfg.F5Config.Object.Routes6
+		}
+		l.routeHandler6, err = route.New(l.name, routes6.GetNetworks(), nil, 0)
+		if err != nil {
+			l.ErrChan <- err
+			return
+		}
+		l.routeHandler6.Add()
+	}
+
 	colorlog.Print(color.HiGreenString("Connection established"))
 }
 
@@ -371,6 +385,10 @@ func (l *vpnLink) RestoreConfig(cfg *config.Config) {
 	if l.routeHandler != nil {
 		log.Printf("Removing routes from %s interface", l.name)
 		l.routeHandler.Del()
+	}
+
+	if l.routeHandler6 != nil {
+		l.routeHandler6.Del()
 	}
 
 	if !cfg.DisableDNS {
